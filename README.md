@@ -69,10 +69,14 @@ When adding the integration, you can either pick an auto-discovered trainer or u
 After setup, open the integration's options to tune update behavior:
 
 - `sleep_timeout` (seconds, default `10`): If speed, cadence, and power stay at `0` for this duration, the trainer is treated as sleeping.
-- `last_seen_interval` (seconds, default `60`): While sleeping, how often `last_seen` is refreshed.
-- `update_throttle` (seconds, default `0`): Minimum time between active sensor publishes. `0` disables throttling.
+- `last_seen_interval` (seconds, default `0`): While sleeping, how often `last_seen` is refreshed as a heartbeat. `0` disables the heartbeat, so `last_seen` only changes while the trainer is in use. Use the sensors' availability to see whether the trainer is reachable.
+- `update_throttle` (seconds, default `0`): Minimum time between active sensor publishes. `0` disables throttling. The latest values are published at the end of each throttle window, so the final reading is never dropped.
 
 Higher `update_throttle` values reduce state churn and database growth at the cost of less frequent updates.
+
+### Connection handling
+
+While connected, the connection is checked every 30 seconds; an active probe is only sent if the trainer has been silent for 30 seconds. If the trainer is unreachable (e.g. switched off), reconnect attempts back off from 10 seconds up to 5 minutes. The failure and the recovery are each logged once; individual attempts are only logged at debug level. Toggle the `Connection` switch to reconnect immediately.
 
 The integration also exposes a diagnostic `Connection` switch in the device UI so you can manually disconnect/reconnect without changing options.
 

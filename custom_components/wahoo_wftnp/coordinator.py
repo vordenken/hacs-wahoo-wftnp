@@ -9,8 +9,8 @@ from datetime import timedelta
 from typing import Any, Dict
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -35,6 +35,15 @@ from .wftnp import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Connected: how often the connection is checked.
+CHECK_INTERVAL = timedelta(seconds=30)
+# Disconnected: reconnect attempts back off exponentially between these bounds.
+RECONNECT_INTERVAL_MIN = timedelta(seconds=10)
+RECONNECT_INTERVAL_MAX = timedelta(minutes=5)
+# A notification within this window proves the connection is alive, so the
+# active probe (an extra request to the trainer) can be skipped.
+LIVENESS_WINDOW = 30.0
+
 
 def _has_activity(data: Dict[str, Any]) -> bool:
     for key in ("speed_kmh", "cadence_rpm", "power_w"):
@@ -58,7 +67,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             hass,
             _LOGGER,
             name=entry_data.get(CONF_NAME),
-            update_interval=timedelta(seconds=30),
+            update_interval=CHECK_INTERVAL,
         )
         self._host: str = entry_data[CONF_HOST]
         self._port: int = entry_data[CONF_PORT]
@@ -69,8 +78,6 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._has_control = False
         self._manufacturer = "Wahoo"
         self._model = "KICKR CORE"
-        self._unsub_poll = None
-        self._reconnect_notice_sent = False
         self._sleep_timeout = float(
             entry.options.get(CONF_SLEEP_TIMEOUT, DEFAULT_SLEEP_TIMEOUT)
         )
@@ -84,6 +91,10 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._last_activity_monotonic = time.monotonic()
         self._last_publish_monotonic = 0.0
         self._last_seen_publish_monotonic = 0.0
+        self._last_packet_monotonic = 0.0
+        self._pending_data: Dict[str, Any] | None = None
+        self._unsub_flush = None
+        self._reconnect_delay: timedelta | None = None
 
     @property
     def host(self) -> str:
@@ -111,6 +122,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
     async def async_setup(self) -> None:
         async def on_notify(char_uuid, value: bytes) -> None:
+            self._last_packet_monotonic = time.monotonic()
             if char_uuid == INDOOR_BIKE_DATA_UUID:
                 data = parse_indoor_bike_data(value)
                 if data:
@@ -120,11 +132,8 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         try:
             await self._connect_and_init()
         except Exception as err:
-            _LOGGER.warning("Initial connect failed; will retry in background: %s", err)
-        if self._unsub_poll is None:
-            self._unsub_poll = async_track_time_interval(
-                self.hass, self._async_periodic_check, timedelta(seconds=10)
-            )
+            # The first refresh retries right away and reports the failure once.
+            _LOGGER.debug("Initial connect failed: %s", err)
 
     async def _handle_indoor_bike_data(self, data: Dict[str, Any]) -> None:
         now = time.monotonic()
@@ -145,6 +154,9 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         return (now - last_activity_monotonic) >= self._sleep_timeout
 
     def _maybe_publish_last_seen(self, now: float) -> None:
+        # 0 disables the idle heartbeat: last_seen then only moves on activity.
+        if self._last_seen_interval <= 0:
+            return
         if (now - self._last_seen_publish_monotonic) < self._last_seen_interval:
             return
         self._last_seen_publish_monotonic = now
@@ -153,22 +165,40 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self.async_set_updated_data(updated)
 
     def _publish_active(self, data: Dict[str, Any], now: float) -> None:
-        updated = dict(self.data or {})
+        updated = dict(self._pending_data or self.data or {})
         updated.update(data)
         updated["last_seen"] = dt_util.utcnow()
 
-        if (
-            self._update_throttle
-            and (now - self._last_publish_monotonic) < self._update_throttle
-        ):
+        remaining = self._update_throttle - (now - self._last_publish_monotonic)
+        if self._update_throttle and remaining > 0:
+            # Keep the newest values and publish them when the throttle window
+            # ends, so the final reading (e.g. 0 W after a ride) is never lost.
+            self._pending_data = updated
+            if self._unsub_flush is None:
+                self._unsub_flush = async_call_later(
+                    self.hass, remaining, self._flush_pending
+                )
             return
 
+        self._publish(updated, now)
+
+    def _publish(self, data: Dict[str, Any], now: float) -> None:
+        self._cancel_flush()
+        self._pending_data = None
         self._last_publish_monotonic = now
         self._last_seen_publish_monotonic = now
-        self.async_set_updated_data(updated)
+        self.async_set_updated_data(data)
 
-    async def _async_periodic_check(self, _now) -> None:
-        await self.async_request_refresh()
+    @callback
+    def _flush_pending(self, _now) -> None:
+        self._unsub_flush = None
+        if self._pending_data is not None:
+            self._publish(self._pending_data, time.monotonic())
+
+    def _cancel_flush(self) -> None:
+        if self._unsub_flush is not None:
+            self._unsub_flush()
+            self._unsub_flush = None
 
     async def _async_update_data(self) -> Dict[str, Any]:
         """Update data and maintain connection health."""
@@ -187,9 +217,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 return self.data or {}
 
             if not self._connected:
-                await self._attempt_reconnect(
-                    "Kickr Core disconnected; attempting reconnect"
-                )
+                await self._attempt_reconnect()
             else:
                 await self._verify_connection()
 
@@ -197,29 +225,40 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
     async def _verify_connection(self) -> None:
         """Verify connection is alive and reconnect if needed."""
-        try:
-            await asyncio.wait_for(self._client.discover_services(), timeout=3.0)
-        except asyncio.TimeoutError:
-            _LOGGER.warning("Connection check timed out; reconnecting")
-            self._connected = False
-            await self._client.close()
-            await self._attempt_reconnect()
-        except Exception as err:
-            _LOGGER.warning("Connection check failed; reconnecting: %s", err)
-            self._connected = False
-            await self._client.close()
-            await self._attempt_reconnect()
+        if not self._client.is_receiving:
+            _LOGGER.debug("Receive loop stopped; reconnecting")
+        elif time.monotonic() - self._last_packet_monotonic < LIVENESS_WINDOW:
+            return
+        else:
+            try:
+                await asyncio.wait_for(self._client.discover_services(), timeout=3.0)
+                return
+            except Exception as err:  # includes asyncio.TimeoutError
+                _LOGGER.debug("Connection check failed; reconnecting: %r", err)
 
-    async def _attempt_reconnect(self, info_message: str = None) -> None:
-        """Attempt to reconnect and raise UpdateFailed on error."""
-        if info_message and not self._reconnect_notice_sent:
-            _LOGGER.info(info_message)
-            self._reconnect_notice_sent = True
+        self._connected = False
+        await self._client.close()
+        await self._attempt_reconnect()
 
+    async def _attempt_reconnect(self) -> None:
+        """Attempt to reconnect and raise UpdateFailed on error.
+
+        Failures are only logged at debug level here: DataUpdateCoordinator
+        already logs the first failure and the recovery once, which keeps the
+        log quiet while the trainer is switched off.
+        """
         try:
             await self._connect_and_init()
         except Exception as err:
-            _LOGGER.warning("Kickr Core reconnect failed: %s", err)
+            self._reconnect_delay = (
+                RECONNECT_INTERVAL_MIN
+                if self._reconnect_delay is None
+                else min(self._reconnect_delay * 2, RECONNECT_INTERVAL_MAX)
+            )
+            self.update_interval = self._reconnect_delay
+            _LOGGER.debug(
+                "Reconnect failed, next attempt in %s: %s", self.update_interval, err
+            )
             raise UpdateFailed(f"Reconnect failed: {err}") from err
 
     async def _ensure_control(self) -> None:
@@ -268,12 +307,12 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             if not self._connected:
                 await self._connect_and_init()
 
+        # Clear a previous failure right away instead of waiting for the next check.
+        await self.async_request_refresh()
         self.async_update_listeners()
 
     async def async_shutdown(self) -> None:
-        if self._unsub_poll:
-            self._unsub_poll()
-            self._unsub_poll = None
+        self._cancel_flush()
         await self._client.close()
         self._connected = False
         self._manual_disconnect = False
@@ -289,13 +328,15 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             )
             await self._refresh_device_metadata()
             self._connected = True
-            self._reconnect_notice_sent = False
-            _LOGGER.info(
+            self._last_packet_monotonic = time.monotonic()
+            self._reconnect_delay = None
+            self.update_interval = CHECK_INTERVAL
+            _LOGGER.debug(
                 "Connected in monitoring mode - control will be requested when needed"
             )
             self._has_control = False
         except Exception as err:  # broad to surface in config flow
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Failed to connect to Kickr Core at %s:%s: %s",
                 self._host,
                 self._port,

@@ -36,7 +36,7 @@
         "title": "Options",
         "data": {
           "sleep_timeout": "Sleep timeout (seconds)",
-          "last_seen_interval": "Last seen update interval (seconds)",
+          "last_seen_interval": "Last seen heartbeat while sleeping (seconds, 0 = only on activity)",
           "update_throttle": "Update throttle (seconds, 0 = disabled)"
         }
       }

@@ -202,6 +202,11 @@ class WFTNPClient:
         self._reader = None
         self._writer = None
 
+    @property
+    def is_receiving(self) -> bool:
+        """Return True while the receive loop is running."""
+        return self._rx_task is not None and not self._rx_task.done()
+
     def set_notification_callback(
         self, cb: Optional[Callable[[uuid.UUID, bytes], Awaitable[None] | None]]
     ) -> None:
